@@ -64,10 +64,15 @@ export async function getVoices(language: string): Promise<VoiceOption[]> {
     voices: { short_name: string; gender: string; locale: string }[];
   } = await res.json();
 
-  return data.voices.map((v) => ({
-    shortName: v.short_name,
-    displayName: formatVoiceDisplay(v.short_name, v.gender),
-  }));
+  const seen = new Set<string>();
+  const result: VoiceOption[] = [];
+  for (const v of data.voices) {
+    const displayName = formatVoiceDisplay(v.short_name, v.gender);
+    if (seen.has(displayName)) continue;
+    seen.add(displayName);
+    result.push({ shortName: v.short_name, displayName });
+  }
+  return result;
 }
 
 /**

@@ -131,7 +131,7 @@ export default function App() {
 
   const isGenerating = state === 'generating';
   const showVoiceSelector = state === 'detected' || state === 'generating' || state === 'done';
-  const showSubmit = state === 'detected';
+  const showSubmit = state === 'detected' || state === 'done';
   const showProgress = state === 'generating';
   const showDownload = state === 'done' && audioBlob;
   const showClear = text.length > 0;
@@ -176,7 +176,7 @@ export default function App() {
                 <svg className="btn-primary__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <polygon points="5 3 19 12 5 21 5 3" />
                 </svg>
-                Generate MP3
+                {state === 'done' ? 'Regenerate MP3' : 'Generate MP3'}
               </button>
             )}
             

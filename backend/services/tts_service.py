@@ -23,10 +23,9 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Constants & Configuration
 # ---------------------------------------------------------------------------
-WORDS_PER_MINUTE = 150
-# ~350 words (~2.3 mins of audio) balances parallel speedup, fast progress updates,
-# and low retry cost without excessive WebSocket connection overhead.
-MAX_WORDS_PER_CHUNK = int(os.getenv("MAX_WORDS_PER_CHUNK", "350"))
+WORDS_PER_MINUTE = 130
+# 130 words per chunk — matches source of truth (TTS/audiobook.py).
+MAX_WORDS_PER_CHUNK = WORDS_PER_MINUTE
 MIN_FILE_SIZE = 1024  # bytes — valid MP3 is at least ~1 KB
 
 # Concurrency controls:
@@ -41,10 +40,20 @@ LANG_DETECT_SAMPLE_CHARS = 1000
 
 # Pre-compiled regular expressions for text chunking
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
-_SENTENCE_SPLIT_RE = re.compile(
-    r"(?<!\bMr)(?<!\bMs)(?<!\bDr)(?<!\bSt)(?<!\bProf)(?<!\bMrs)"
-    r"(?<=[.!?\u2026])\s+(?=[^\s\da-z])"
+_ABBREV_GUARD_RE = re.compile(
+    r"\b(?:г|гг|в|вв|т|д|п|др|пр|см|ср|им|ул|кв|рис|табл|ст|гл|ч|стр|руб|коп|"
+    r"Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|etc|e\.g|i\.e)\.\s+(?=[А-ЯЁA-Z])",
+    re.UNICODE,
 )
+_INITIALS_GUARD_RE = re.compile(r"\b([А-ЯЁA-Z])\.\s+(?=[А-ЯЁA-Z])")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?\u2026])\s+(?=[А-ЯЁA-Z«\"'(–—\[])")
+_WORD_RE = re.compile(r"\S+")
+_SENTINEL_SPACE = "\x00"
+
+
+def _count_words(text: str) -> int:
+    return sum(1 for _ in _WORD_RE.finditer(text))
+
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[;,])\s+|\s+(?=[—–]\s)")
 
 # Global concurrency semaphore across all requests
@@ -282,76 +291,90 @@ def split_text_into_chunks(
     text: str, max_words: int = MAX_WORDS_PER_CHUNK
 ) -> list[str]:
     """
-    Split *text* into chunks of ~max_words, preserving structure without cutting mid-sentence.
+    Split *text* into chunks of ~max_words, never cutting mid-sentence.
+    Ported 1:1 from the source of truth (TTS/audiobook.py).
 
-    Universal split hierarchy:
-      1. Paragraph breaks (double newlines)
-      2. Sentence endings (.!?...) avoiding abbreviation lookbehinds
-      3. Clause boundaries (; , — –) for oversized sentences
-      4. Word boundaries (last resort)
+    Split hierarchy: paragraphs -> sentences (abbreviation/initials guarded)
+    -> clauses (; , — –) -> words.
     """
     if not text or not text.strip():
         return []
 
-    def wc(s: str) -> int:
-        return len(s.split())
-
-    def split_sentences(paragraph: str) -> list[str]:
-        p = paragraph.replace("...", "\u2026")
-        parts = _SENTENCE_SPLIT_RE.split(p)
-        return [s.strip() for s in parts if s.strip()]
+    def split_by_words(s: str, limit: int) -> list[str]:
+        words = s.split()
+        return [" ".join(words[i : i + limit]) for i in range(0, len(words), limit)]
 
     def split_oversized(sentence: str, limit: int) -> list[str]:
         clauses = _CLAUSE_SPLIT_RE.split(sentence)
-        if len(clauses) > 1:
-            parts, buf, n = [], [], 0
-            for cl in clauses:
-                cw = wc(cl)
-                if n + cw > limit and buf:
+        if len(clauses) <= 1:
+            return split_by_words(sentence, limit)
+
+        parts: list[str] = []
+        buf: list[str] = []
+        buf_words = 0
+        for cl in clauses:
+            cl = cl.strip()
+            if not cl:
+                continue
+            cw = _count_words(cl)
+            if cw > limit:
+                if buf:
                     parts.append(" ".join(buf))
-                    buf, n = [cl], cw
-                else:
-                    buf.append(cl)
-                    n += cw
-            if buf:
+                    buf, buf_words = [], 0
+                parts.extend(split_by_words(cl, limit))
+                continue
+            if buf_words + cw > limit and buf:
                 parts.append(" ".join(buf))
-            return parts
-        words = sentence.split()
-        return [" ".join(words[i : i + limit]) for i in range(0, len(words), limit)]
+                buf, buf_words = [cl], cw
+            else:
+                buf.append(cl)
+                buf_words += cw
+        if buf:
+            parts.append(" ".join(buf))
+        return parts
 
-    paragraphs = _PARAGRAPH_SPLIT_RE.split(text.replace("\r\n", "\n"))
-    sentences: list[str] = []
-    for para in paragraphs:
-        para_clean = para.strip()
-        if para_clean:
-            sentences.extend(split_sentences(para_clean))
+    def split_sentences(paragraph: str) -> list[str]:
+        p = paragraph.replace("...", "\u2026")
+        p = _ABBREV_GUARD_RE.sub(lambda m: m.group(0).rstrip() + _SENTINEL_SPACE, p)
+        p = _INITIALS_GUARD_RE.sub(lambda m: m.group(0).rstrip() + _SENTINEL_SPACE, p)
+        parts = _SENTENCE_SPLIT_RE.split(p)
+        return [
+            " ".join(s.replace(_SENTINEL_SPACE, " ").split())
+            for s in parts
+            if s.strip()
+        ]
 
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     chunks: list[str] = []
-    chunk: list[str] = []
+    buf: list[str] = []
     count = 0
 
-    for sent in sentences:
-        sw = wc(sent)
-        if sw > max_words:
-            if chunk:
-                chunks.append(" ".join(chunk))
-                chunk, count = [], 0
-            chunks.extend(split_oversized(sent, max_words))
+    for para in _PARAGRAPH_SPLIT_RE.split(normalized):
+        para = para.strip()
+        if not para:
             continue
-        if count + sw > max_words:
-            if chunk:
-                chunks.append(" ".join(chunk))
-            chunk, count = [sent], sw
-        else:
-            chunk.append(sent)
-            count += sw
+        for sent in split_sentences(para):
+            sw = _count_words(sent)
+            if sw == 0:
+                continue
+            if sw > max_words:
+                if buf:
+                    chunks.append(" ".join(buf))
+                    buf, count = [], 0
+                chunks.extend(split_oversized(sent, max_words))
+                continue
+            if count + sw > max_words and buf:
+                chunks.append(" ".join(buf))
+                buf, count = [sent], sw
+            else:
+                buf.append(sent)
+                count += sw
 
-    if chunk:
-        chunks.append(" ".join(chunk))
+    if buf:
+        chunks.append(" ".join(buf))
 
     logger.info("Split text into %d chunk(s)", len(chunks))
     return chunks
-
 
 # ---------------------------------------------------------------------------
 # TTS generation (Native Async with Dual Concurrency Control)

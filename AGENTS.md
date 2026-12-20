@@ -1,5 +1,8 @@
 # AGENTS.md — Python & Web Project Context
 
+## 0. Engine Source of Truth
+- The backend TTS engine (chunking by 130 words, edge-tts generation, retries, FFmpeg merge) must match `C:\Users\romas\Documents\Code\TTS\audiobook.py`. That file works well; when behavior differs, treat it as correct and align `backend/services/tts_service.py` / `audio_merge.py` with it.
+
 ## 1. Tech Stack & Environment
 - **Python Version:** Python 3.12+ (base container: `python:3.12-slim-bookworm` in `backend/Dockerfile`).
 - **Environment & Package Manager:**
